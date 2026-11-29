@@ -28,6 +28,8 @@ pub struct FcBackup {
 #[derive(Debug)]
 pub enum ReadError {
     NotFlightController(String),
+    /// A flight controller running firmware we don't back up (KISS, INAV...): the 4-letter variant it reported.
+    OtherFirmware(String),
     Io(io::Error),
 }
 
@@ -39,6 +41,7 @@ impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadError::NotFlightController(m) => write!(f, "{m}"),
+            ReadError::OtherFirmware(name) => write!(f, "firmware is {name}, not one of FirmwareVariants in settings.json"),
             ReadError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -72,7 +75,7 @@ pub fn read_backup(link: &mut dyn Link, cli_command: &str, variants: &[String], 
         Some(v) => {
             let name = String::from_utf8_lossy(&v[..v.len().min(4)]).to_string();
             if !variants.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
-                return Err(ReadError::NotFlightController(format!("firmware is {name}, not one of FirmwareVariants in settings.json")));
+                return Err(ReadError::OtherFirmware(name));
             }
             r.variant = Some(name);
             if let Some(uid) = msp(link, MSP_UID, Duration::from_millis(700))? {
@@ -468,7 +471,7 @@ mod tests {
         assert!(matches!(read_backup(&mut fc, "diff all", &variants(), Duration::from_secs(3)), Err(ReadError::NotFlightController(_))));
         let mut inav = FakeFc::new(DIFF);
         inav.variant = "INAV".into();
-        assert!(matches!(read_backup(&mut inav, "diff all", &variants(), Duration::from_secs(3)), Err(ReadError::NotFlightController(_))));
+        assert!(matches!(read_backup(&mut inav, "diff all", &variants(), Duration::from_secs(3)), Err(ReadError::OtherFirmware(v)) if v == "INAV"));
     }
 
     #[test]

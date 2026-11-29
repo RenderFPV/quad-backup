@@ -58,6 +58,12 @@ impl Platform for PosixPlatform {
         if MAC { mac_vendor_id(port) } else { linux_vendor_id(port) }
     }
 
+    /// On Linux /dev/ttyACM0 goes to whichever board is plugged in, so use the USB serial number when there is one.
+    /// A Mac's port name already includes it (cu.usbmodem<serial>).
+    fn device_key(&self, port: &str) -> Option<String> {
+        if MAC { Some(port.to_string()) } else { linux_usb_serial(port) }
+    }
+
     fn open(&self, port: &str) -> Result<Box<dyn Link>, OpenError> {
         if self.is_in_use(port) == Some(true) {
             return Err(OpenError::Busy);
@@ -138,6 +144,13 @@ fn linux_vendor_id(port: &str) -> Option<String> {
     let iface = fs::canonicalize(format!("/sys/class/tty/{name}/device")).ok()?;
     let id = fs::read_to_string(iface.parent()?.join("idVendor")).ok()?;
     Some(id.trim().to_uppercase())
+}
+
+fn linux_usb_serial(port: &str) -> Option<String> {
+    let name = Path::new(port).file_name()?.to_string_lossy().into_owned();
+    let device = fs::canonicalize(format!("/sys/class/tty/{name}/device")).ok()?.parent()?.to_path_buf();
+    let read = |f: &str| fs::read_to_string(device.join(f)).ok().map(|s| s.trim().to_string());
+    Some(format!("{}:{}:{}", read("idVendor")?, read("idProduct")?, read("serial")?))
 }
 
 static IOREG: Mutex<Option<(Instant, HashMap<String, String>)>> = Mutex::new(None);

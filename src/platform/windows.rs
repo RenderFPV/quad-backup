@@ -60,6 +60,15 @@ impl Platform for WinPlatform {
         })
     }
 
+    /// The USB serial number stays with the board (STM32 boards derive it from the chip), whatever COM port it gets.
+    fn device_key(&self, port: &str) -> Option<String> {
+        let usb = serialport::available_ports().ok()?.into_iter().find(|p| p.port_name.eq_ignore_ascii_case(port))?;
+        match usb.port_type {
+            serialport::SerialPortType::UsbPort(u) => u.serial_number.map(|serial| format!("{:04X}:{:04X}:{serial}", u.vid, u.pid)),
+            _ => None,
+        }
+    }
+
     fn open(&self, port: &str) -> Result<Box<dyn Link>, OpenError> {
         match serialport::new(port, 115_200).timeout(Duration::from_millis(50)).open() {
             Ok(mut p) => {
@@ -93,6 +102,10 @@ impl Platform for WinPlatform {
         betaflight_window_open()
     }
 
+    fn other_configurator_open(&self) -> Option<&'static str> {
+        kiss_gui_open().then_some("KISS GUI")
+    }
+
     fn find_launch_target(&self) -> String {
         find_betaflight_shortcut().unwrap_or_else(|| "https://app.betaflight.com".into())
     }
@@ -108,6 +121,8 @@ const BROWSERS: &[&str] = &["chrome", "msedge", "brave", "opera", "vivaldi", "ch
 
 struct Scan {
     found: bool,
+    /// look for KISS GUI instead of Betaflight
+    kiss: bool,
 }
 
 unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -123,6 +138,14 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
     let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
     let lower = title.to_lowercase();
+    if scan.kiss {
+        // the KISS GUI runs in Chrome: "KISS ULTRA - Google Chrome" (a Discord channel called "Kiss Ultra" doesn't count)
+        if lower.starts_with("kiss ultra") || lower.starts_with("kiss gui") || lower.starts_with("kissfc") {
+            scan.found = true;
+            return 0;
+        }
+        return 1;
+    }
     if !lower.contains("betaflight") {
         return 1;
     }
@@ -158,7 +181,13 @@ fn process_name(pid: u32) -> String {
 
 /// True when the desktop Betaflight Configurator or the Betaflight web app (installed or in a browser tab) is open.
 pub fn betaflight_window_open() -> bool {
-    let mut scan = Scan { found: false };
+    let mut scan = Scan { found: false, kiss: false };
+    unsafe { EnumWindows(Some(enum_window), &mut scan as *mut Scan as LPARAM) };
+    scan.found
+}
+
+pub fn kiss_gui_open() -> bool {
+    let mut scan = Scan { found: false, kiss: true };
     unsafe { EnumWindows(Some(enum_window), &mut scan as *mut Scan as LPARAM) };
     scan.found
 }

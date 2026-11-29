@@ -205,6 +205,18 @@ pub struct DroneDb {
     pub drones: Vec<Drone>,
     /// Drones you clicked Forget on, kept (with their folder) so they can be restored.
     pub forgotten: Vec<Drone>,
+    /// Boards running firmware that isn't backed up (KISS, INAV...). Their ports are never opened again.
+    pub other_boards: Vec<OtherBoard>,
+}
+
+/// A board that answered with firmware we don't back up, recognised by its USB identity. Its own configurator
+/// connects the moment it's plugged in, and even our quick firmware check knocks that off.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct OtherBoard {
+    pub device: String,
+    pub firmware: String,
+    pub first_seen: String,
 }
 
 // The backup worker and the UI both edit drones.json, so every write re-reads it under this lock.
@@ -245,6 +257,18 @@ impl DroneDb {
                 && (d.craft_name.as_deref().map_or(false, |c| c.eq_ignore_ascii_case(craft))
                     || d.name.as_deref().map_or(false, |n| n.eq_ignore_ascii_case(craft)))
         })
+    }
+
+    pub fn other_firmware(&self, device: &str) -> Option<&str> {
+        self.other_boards.iter().find(|b| b.device == device).map(|b| b.firmware.as_str())
+    }
+
+    pub fn remember_other_board(device: &str, firmware: &str) {
+        Self::mutate(|db| {
+            db.other_boards.retain(|b| b.device != device);
+            let first_seen = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            db.other_boards.push(OtherBoard { device: device.into(), firmware: firmware.into(), first_seen });
+        });
     }
 
     pub fn mutate(change: impl FnOnce(&mut DroneDb)) {

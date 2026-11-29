@@ -23,10 +23,14 @@ pub trait Platform: Send + Sync + 'static {
     fn list_ports(&self) -> Vec<String>;
     /// USB vendor ID like "0483", or None if unknown
     fn vendor_id(&self, port: &str) -> Option<String>;
+    /// Names the USB device behind a port so it can be recognised after a replug or restart (None if it can't be).
+    fn device_key(&self, _port: &str) -> Option<String> { None }
     fn open(&self, port: &str) -> Result<Box<dyn Link>, OpenError>;
     /// Some(true) = another program has it open, Some(false) = free, None = unknown/gone
     fn is_in_use(&self, port: &str) -> Option<bool>;
     fn is_betaflight_running(&self) -> bool;
+    /// Another firmware's configurator that connects to boards as they're plugged in (KISS GUI), if one is open.
+    fn other_configurator_open(&self) -> Option<&'static str> { None }
     fn find_launch_target(&self) -> String;
     fn launch(&self, target: &str) -> io::Result<()>;
     /// check ports for a Betaflight connection even when Betaflight isn't seen running
@@ -81,6 +85,8 @@ struct Inner {
     expected_reboots: Mutex<HashMap<String, Instant>>,
     /// ports known to have a flight controller on them; watched for Betaflight disconnects
     fc_ports: Mutex<HashSet<String>>,
+    /// Boards that answered with firmware we don't back up but have no USB identity (port -> variant), for this run.
+    other_firmware: Mutex<HashMap<String, String>>,
     /// held while the worker has a port open, so the in-use check never collides with a backup
     port_gate: Mutex<()>,
     stopping: AtomicBool,
@@ -119,6 +125,7 @@ impl Engine {
                 pending_special: Mutex::new(HashMap::new()),
                 expected_reboots: Mutex::new(HashMap::new()),
                 fc_ports: Mutex::new(HashSet::new()),
+                other_firmware: Mutex::new(HashMap::new()),
                 port_gate: Mutex::new(()),
                 stopping: AtomicBool::new(false),
                 settings: RwLock::new(Settings::load()),
@@ -412,6 +419,26 @@ impl Inner {
             }
         }
 
+        // A board running other firmware (KISS, INAV...) is left alone from then on: its own configurator connects the
+        // moment it's plugged in, and every probe of ours would knock it off the port.
+        // (Adding that firmware to the list in Settings brings the board back.)
+        let device = self.platform.device_key(port);
+        let known = match &device {
+            Some(key) => DroneDb::load().other_firmware(key).map(str::to_string),
+            None => self.other_firmware.lock().unwrap().get(port).cloned(),
+        };
+        if let Some(firmware) = known.filter(|f| !s.firmware_variants.iter().any(|v| v.eq_ignore_ascii_case(f))) {
+            log(format!("{port}: {firmware} board - leaving it alone"));
+            return Outcome::NotFlightController;
+        }
+        // A board plugged in while KISS GUI is open is almost certainly for KISS GUI, so don't even check it.
+        if kind == JobKind::PluggedIn {
+            if let Some(app) = self.platform.other_configurator_open() {
+                log(format!("{port}: {app} is open, so I'm leaving this board alone (Back up now still works)"));
+                return Outcome::NotFlightController;
+            }
+        }
+
         // Older firmware reboots on leaving the CLI; expect that before it can happen and withdraw it if it didn't.
         self.expected_reboots.lock().unwrap().insert(port.to_string(), Instant::now() + Duration::from_secs(60));
         let result = {
@@ -459,6 +486,16 @@ impl Inner {
             Err(Some(ReadError::NotFlightController(why))) => {
                 self.expected_reboots.lock().unwrap().remove(port);
                 log(format!("{port}: not backed up - {why}"));
+                return Outcome::NotFlightController;
+            }
+            Err(Some(ReadError::OtherFirmware(firmware))) => {
+                self.expected_reboots.lock().unwrap().remove(port);
+                match &device {
+                    Some(key) => DroneDb::remember_other_board(key, &firmware),
+                    None => { self.other_firmware.lock().unwrap().insert(port.to_string(), firmware.clone()); }
+                }
+                let until = if device.is_some() { "from now on" } else { "until I restart" };
+                log(format!("{port}: not backed up - firmware is {firmware}, not one of FirmwareVariants. I'll leave this board alone {until}"));
                 return Outcome::NotFlightController;
             }
             Err(Some(ReadError::Io(e))) => {
@@ -596,6 +633,7 @@ mod tests {
     struct Device {
         diff: String,
         old_firmware: bool,
+        variant: Option<String>, // None = Betaflight
     }
 
     /// A pretend computer: ports appear/disappear, "Betaflight" can hold a port, FCs can reboot.
@@ -605,6 +643,8 @@ mod tests {
         in_use: Mutex<HashSet<String>>,
         betaflight_running: AtomicBool,
         launches: Mutex<u32>,
+        opens: Mutex<HashMap<String, u32>>,
+        kiss_gui_open: AtomicBool,
     }
 
     impl FakePlatform {
@@ -646,19 +686,25 @@ mod tests {
     impl Platform for SharedPlatform {
         fn list_ports(&self) -> Vec<String> { self.0.present.lock().unwrap().keys().cloned().collect() }
         fn vendor_id(&self, port: &str) -> Option<String> { self.0.present.lock().unwrap().contains_key(port).then(|| "0483".into()) }
+        fn device_key(&self, port: &str) -> Option<String> { Some(format!("usb-{port}")) }
         fn open(&self, port: &str) -> Result<Box<dyn Link>, OpenError> {
             let d = self.0.present.lock().unwrap().get(port).cloned().ok_or_else(|| OpenError::Other(io::Error::new(io::ErrorKind::NotFound, "gone")))?;
             if self.0.in_use.lock().unwrap().contains(port) {
                 return Err(OpenError::Busy);
             }
+            *self.0.opens.lock().unwrap().entry(port.into()).or_default() += 1;
             let mut fc = FakeFc::new(&d.diff);
             fc.old_firmware = d.old_firmware;
+            if let Some(v) = &d.variant {
+                fc.variant = v.clone();
+            }
             Ok(Box::new(FakeLink { fc, platform: self.0.clone(), port: port.into() }))
         }
         fn is_in_use(&self, port: &str) -> Option<bool> {
             self.0.present.lock().unwrap().contains_key(port).then(|| self.0.in_use.lock().unwrap().contains(port))
         }
         fn is_betaflight_running(&self) -> bool { self.0.betaflight_running.load(Ordering::SeqCst) }
+        fn other_configurator_open(&self) -> Option<&'static str> { self.0.kiss_gui_open.load(Ordering::SeqCst).then_some("KISS GUI") }
         fn find_launch_target(&self) -> String { "fake-betaflight".into() }
         fn launch(&self, _: &str) -> io::Result<()> { *self.0.launches.lock().unwrap() += 1; Ok(()) }
     }
@@ -719,7 +765,7 @@ mod tests {
         engine.start();
         let folder = ui.folder.clone();
         let n = || files(&folder);
-        let mut dev = Device { diff: DIFF.into(), old_firmware: false };
+        let mut dev = Device { diff: DIFF.into(), old_firmware: false, variant: None };
         let replug = |d: &Device| { platform.unplug("COM9"); thread::sleep(Duration::from_millis(500)); platform.plug("COM9", d); };
 
         // 1. brand-new quad plugged in, Betaflight closed
@@ -828,6 +874,28 @@ mod tests {
         replug(&dev);
         assert!(wait_for(|| ui.asks() == asks + 2, 8000), "turned back on -> asks where to save");
         assert!(wait_for(|| n() == files_before + 1, 5000), "...and backs it up");
+
+        // 14. a KISS board: checked once, then never opened again (its own GUI needs the port)
+        let kiss = Device { diff: String::new(), old_firmware: false, variant: Some("KISS".into()) };
+        let opens = |p: &str| platform.opens.lock().unwrap().get(p).copied().unwrap_or(0);
+        let toasts_now = ui.total();
+        platform.plug("COM12", &kiss);
+        assert!(wait_for(|| opens("COM12") == 1, 3000), "KISS board -> checked once");
+        platform.unplug("COM12");
+        thread::sleep(Duration::from_millis(500));
+        platform.plug("COM12", &kiss);
+        thread::sleep(Duration::from_millis(1500));
+        assert!(opens("COM12") == 1 && ui.total() == toasts_now, "replugged KISS board -> left alone, no pop-ups");
+        assert!(DroneDb::load().other_firmware("usb-COM12") == Some("KISS"), "...and remembered in drones.json");
+        platform.unplug("COM12");
+
+        // 15. a brand-new board plugged in while KISS GUI is open: not even checked
+        platform.kiss_gui_open.store(true, Ordering::SeqCst);
+        platform.plug("COM13", &kiss);
+        thread::sleep(Duration::from_millis(1500));
+        assert!(opens("COM13") == 0 && ui.total() == toasts_now, "KISS GUI open -> new board left alone");
+        platform.unplug("COM13");
+        platform.kiss_gui_open.store(false, Ordering::SeqCst);
 
         engine.stop();
         println!("pop-ups: {:?}", ui.toasts.lock().unwrap());

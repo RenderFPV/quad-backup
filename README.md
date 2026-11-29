@@ -58,6 +58,7 @@ Other things it does:
 - **No pile of duplicates:** if a quad's settings match its last backup, no new copy is saved. You get a "nothing new" pop-up instead. You can turn this off in Settings, and special backups are always kept.
 - **Reboots aren't plug-ins:** if the FC reboots after you hit Save, it isn't backed up again.
 - **New FC, same quad:** if you replace an FC and keep the craft name, the window offers that drone's existing folder.
+- **Leaves other firmware alone:** a KISS (or INAV) board is checked once, then remembered and never opened again, so its own configurator can connect. While KISS GUI is open, newly plugged boards aren't touched at all.
 
 ## ★ Special backups
 
